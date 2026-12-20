@@ -26,10 +26,11 @@ class Worktree:
     head: str = ""
     locked: bool = False
     default_branch: bool = False
+    primary: bool = False
 
     @property
     def classification(self) -> str:
-        if self.locked or self.default_branch:
+        if self.primary or self.locked or self.default_branch:
             return "protected"
         return decide(self.branch, self.clean, self.merged, self.open_pr)
 
@@ -100,12 +101,34 @@ def inspect(path: Path) -> Worktree | None:
     if rc != 0:
         return None
     # The first record is the primary worktree, never a removal candidate.
-    for record in listing.split("\0\0")[1:]:
+    for index, record in enumerate(listing.split("\0\0")):
         fields = record.split("\0")
         if fields[0] == "worktree " + str(path):
             break
     else:
-        return None
+        # In a submodule Git can list the primary gitdir instead of the
+        # checkout path. Confirm both the worktree root and primary gitdir.
+        rc, info = _git(
+            [
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-dir",
+                "--git-common-dir",
+            ],
+            path,
+        )
+        parts = info.splitlines()
+        fields = listing.split("\0\0", 1)[0].split("\0")
+        if (
+            rc
+            or len(parts) != 3
+            or parts[0] != str(path)
+            or parts[1] != parts[2]
+            or fields[0] != "worktree " + parts[1]
+        ):
+            return None
+        index = 0
     head = next((s[5:] for s in fields if s.startswith("HEAD ")), "")
     branch = next(
         (
@@ -133,6 +156,9 @@ def inspect(path: Path) -> Worktree | None:
     )
     if rc != 0:
         return None
+    # Initialized submodules can have a .git file and a primary registration.
+    if index == 0:
+        return Worktree(path, branch, not status, False, False, head, primary=True)
     merge_status = _merge_status(path, head, branch)
     if merge_status is None:
         return None

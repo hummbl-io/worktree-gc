@@ -81,6 +81,20 @@ class TestCleanup(unittest.TestCase):
         self.assertEqual(self.invoke("--fix")[0], 2)
         self.assertTrue(other.exists() and self.wt.exists())
 
+    def test_initialized_submodule_is_protected_without_blocking_sibling(self):
+        bare = self.root / "origin.git"
+        self.git("clone", "--bare", str(self.repo), str(bare))
+        self.git(
+            "-c", "protocol.file.allow=always", "submodule", "add", str(bare), "sub"
+        )
+        sub = self.repo / "sub"
+        self.assertTrue((sub / ".git").is_file())
+        code, report = self.invoke("--fix")
+        self.assertEqual(code, 0, report)
+        self.assertIn("protected=1", report)
+        self.assertTrue((sub / ".git").is_file())
+        self.assertFalse(self.wt.exists())
+
     def test_missing_root_and_invalid_marker_block_batch(self):
         bad = self.root / "missing"
         self.assertEqual(self.invoke(str(bad), "--fix")[0], 2)

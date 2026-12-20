@@ -10,7 +10,8 @@ python -m worktree_gc --roots ~/projects ~/_worktrees
 Report mode makes no GitHub queries. Its reclaimable count is provisional.
 The search checks physical directories through depth six, skips Git metadata,
 dependency and virtual environment directories, and stops at linked worktrees.
-Overlapping roots are deduplicated.
+Overlapping roots are deduplicated. Initialized submodules with a verified
+primary registration are protected. Invalid Git markers block cleanup.
 
 ## Before cleanup
 
