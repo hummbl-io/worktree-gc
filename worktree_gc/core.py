@@ -1,14 +1,12 @@
-"""Fail-closed git worktree classification and garbage collection.
-
-Finds git worktrees under a set of roots (directories whose `.git` is a file
-pointing at a gitdir), classifies each, and — only in `--fix` mode — removes
-the provably-merged ones. The design is fail-closed: if any worktree cannot be
-classified, no removal happens.
-"""
+"""Inspect linked Git worktrees. Only --fix may remove eligible worktrees."""
 
 from __future__ import annotations
 
+import argparse
+import json
 import os
+import re
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -16,7 +14,6 @@ from pathlib import Path
 
 RESERVED_BRANCHES = {"", "?", "HEAD", "main", "master"}
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__"}
-GITDIR_RE = __import__("re").compile(r"^gitdir:\s*(.+)$")
 
 
 @dataclass
@@ -26,13 +23,19 @@ class Worktree:
     clean: bool
     merged: bool
     open_pr: bool
+    head: str = ""
+    locked: bool = False
+    default_branch: bool = False
+    primary: bool = False
+
+    @property
+    def classification(self) -> str:
+        if self.primary or self.locked or self.default_branch:
+            return "protected"
+        return decide(self.branch, self.clean, self.merged, self.open_pr)
 
 
 def decide(branch: str, clean: bool, merged: bool, open_pr: bool) -> str:
-    """Classify a worktree from its observable state.
-
-    Returns one of: reclaimable, protected, dirty, unmerged.
-    """
     if not clean:
         return "dirty"
     if branch in RESERVED_BRANCHES:
@@ -46,135 +49,268 @@ def decide(branch: str, clean: bool, merged: bool, open_pr: bool) -> str:
 
 def _git(args: list[str], cwd: Path, timeout: int = 30) -> tuple[int, str]:
     try:
-        p = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, timeout=timeout)
-        return p.returncode, (p.stdout or "").strip()
-    except (OSError, subprocess.SubprocessError):
+        p = subprocess.run(
+            ["git", *args], cwd=cwd, capture_output=True, check=False, timeout=timeout
+        )
+        return p.returncode, p.stdout.decode("utf-8").rstrip("\n")
+    except (OSError, UnicodeError, subprocess.SubprocessError):
         return -1, ""
 
 
-def inspect(path: Path) -> Worktree | None:
-    """Inspect a worktree directory; None if it is not a git worktree or is unreadable."""
-    dotgit = path / ".git"
-    if not dotgit.is_file():
-        return None
-    try:
-        head = dotgit.read_text(encoding="utf-8", errors="replace").splitlines()[0]
-    except (OSError, IndexError):
-        return None
-    if not GITDIR_RE.match(head.strip()):
-        return None
-    rc, branch = _git(["rev-parse", "--abbrev-ref", "HEAD"], path)
+def _merge_status(path: Path, head: str, branch: str) -> tuple[bool, bool] | None:
+    """Use the local origin default, falling back to origin/main only if absent."""
+    rc, refs = _git(
+        [
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(symref)",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+        path,
+    )
     if rc != 0:
-        branch = "?"
-    rc, status = _git(["status", "--porcelain"], path)
-    clean = rc == 0 and not status
-    merged = False
-    if branch not in ("?", ""):
-        for ref in ("origin/HEAD", "origin/main"):
-            rc, _ = _git(["merge-base", "--is-ancestor", branch, ref], path)
-            if rc == 0:
-                merged = True
-                break
-    return Worktree(path=path, branch=branch, clean=clean, merged=merged, open_pr=False)
+        return None
+    tips = {}
+    for line in refs.splitlines():
+        parts = line.split(" ", 2)
+        if len(parts) != 3:
+            return None
+        name, target, symbolic = parts
+        tips[name] = (target, symbolic)
+    upstream = tips.get("refs/remotes/origin/HEAD") or tips.get(
+        "refs/remotes/origin/main"
+    )
+    if not upstream:
+        return False, False
+    target, symbolic = upstream
+    rc, _ = _git(["merge-base", "--is-ancestor", head, target], path)
+    if rc not in (0, 1):
+        return None
+    return rc == 0, symbolic == f"refs/remotes/origin/{branch}"
+
+
+def inspect(path: Path) -> Worktree | None:
+    """Require Git's linked-worktree registration to agree with the directory."""
+    try:
+        if path.is_symlink() or not stat.S_ISREG((path / ".git").lstat().st_mode):
+            return None
+        path = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    rc, listing = _git(["worktree", "list", "--porcelain", "-z"], path)
+    if rc != 0:
+        return None
+    # The first record is the primary worktree, never a removal candidate.
+    for index, record in enumerate(listing.split("\0\0")):
+        fields = record.split("\0")
+        if fields[0] == "worktree " + str(path):
+            break
+    else:
+        # In a submodule Git can list the primary gitdir instead of the
+        # checkout path. Confirm both the worktree root and primary gitdir.
+        rc, info = _git(
+            [
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-dir",
+                "--git-common-dir",
+            ],
+            path,
+        )
+        parts = info.splitlines()
+        fields = listing.split("\0\0", 1)[0].split("\0")
+        if (
+            rc
+            or len(parts) != 3
+            or parts[0] != str(path)
+            or parts[1] != parts[2]
+            or fields[0] != "worktree " + parts[1]
+        ):
+            return None
+        index = 0
+    head = next((s[5:] for s in fields if s.startswith("HEAD ")), "")
+    branch = next(
+        (
+            s.removeprefix("branch refs/heads/")
+            for s in fields
+            if s.startswith("branch refs/heads/")
+        ),
+        "",
+    )
+    if "detached" in fields:
+        branch = "HEAD"
+    if not head or not branch:
+        return None
+    locked = any(s.split(" ", 1)[0] in ("locked", "prunable") for s in fields)
+    rc, status = _git(
+        [
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "--ignore-submodules=none",
+        ],
+        path,
+    )
+    if rc != 0:
+        return None
+    # Initialized submodules can have a .git file and a primary registration.
+    if index == 0:
+        return Worktree(path, branch, not status, False, False, head, primary=True)
+    merge_status = _merge_status(path, head, branch)
+    if merge_status is None:
+        return None
+    merged, default_branch = merge_status
+    return Worktree(
+        path, branch, not status, merged, False, head, locked, default_branch
+    )
 
 
 def find_worktrees(roots: list[Path], max_depth: int = 6) -> list[Path]:
-    found: list[Path] = []
+    """Stay inside physical directories. Propagate incomplete traversal to the caller."""
+    found: set[Path] = set()
     for root in roots:
-        if not root.is_dir():
-            continue
-        stack = [(root, 0)]
+        if root.is_symlink() or not root.is_dir():
+            raise OSError("invalid root")
+        stack = [(root.resolve(strict=True), 0)]
         while stack:
             d, depth = stack.pop()
-            if depth > max_depth:
-                continue
-            if (d / ".git").is_file():
-                found.append(d)
-                continue  # a worktree; don't descend
             try:
-                entries = list(d.iterdir())
-            except OSError:
+                marker = (d / ".git").lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISDIR(marker.st_mode):
+                    found.add(d)
+                    continue
+            if depth >= max_depth:
                 continue
-            for e in entries:
-                if e.is_dir() and e.name not in SKIP_DIRS and not e.name.startswith(".git"):
-                    stack.append((e, depth + 1))
-    return found
+            with os.scandir(d) as entries:
+                for entry in entries:
+                    if entry.name in SKIP_DIRS or entry.name.startswith(".git"):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append((Path(entry.path), depth + 1))
+    return sorted(found)
 
 
-def mark_open_pr(worktrees: list[Worktree], repo: Path) -> None:
-    """Mark worktrees whose branch has an open PR (via `gh`), if available."""
-    if not (repo / ".git").exists():
-        return
+def _open_pr(worktree: Worktree) -> bool | None:
+    """Only query a known GitHub origin, one branch at a time. Unknown blocks --fix."""
+    rc, url = _git(["remote", "get-url", "origin"], worktree.path)
+    match = re.fullmatch(
+        r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+        r"([A-Za-z0-9-]+/[A-Za-z0-9._-]+)",
+        url,
+    )
+    if rc != 0 or not match:
+        return None
+    repo = match[1].removesuffix(".git")
     try:
         p = subprocess.run(
-            ["gh", "pr", "list", "--state", "open", "--json", "headRefName"],
-            cwd=str(repo), capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        return
-    if p.returncode != 0:
-        return
-    import json
-    try:
+            [
+                "gh",
+                "pr",
+                "list",
+                "--repo",
+                "github.com/" + repo,
+                "--state",
+                "open",
+                "--head",
+                worktree.branch,
+                "--limit",
+                "1",
+                "--json",
+                "headRefName",
+            ],
+            cwd=worktree.path,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        if p.returncode != 0:
+            return None
         rows = json.loads(p.stdout)
-    except ValueError:
-        return
-    if not isinstance(rows, list):
-        return
-    open_branches = {r.get("headRefName") for r in rows if isinstance(r, dict) and r.get("headRefName")}
-    for w in worktrees:
-        if w.branch in open_branches:
-            w.open_pr = True
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+        return None
+    if rows == []:
+        return False
+    if rows == [{"headRefName": worktree.branch}]:
+        return True
+    return None
 
 
 def remove(worktree: Worktree) -> tuple[bool, str]:
-    """Remove a reclaimable worktree via `git worktree remove`. Fail-closed."""
-    if decide(worktree.branch, worktree.clean, worktree.merged, worktree.open_pr) != "reclaimable":
+    """Recheck the exact snapshot before a non-forced removal."""
+    if worktree.classification != "reclaimable" or not worktree.head:
         return False, "not reclaimable"
-    repo = worktree.path
-    rc, err = _git(["worktree", "remove", str(worktree.path)], repo, timeout=120)
-    return rc == 0, err
+    if _open_pr(worktree) is not False:
+        return False, "open PR or PR status unknown"
+    if inspect(worktree.path) != worktree:
+        return False, "worktree changed or could not be inspected"
+    rc, _ = _git(
+        ["worktree", "remove", "--", str(worktree.path)], worktree.path, timeout=120
+    )
+    return rc == 0, "" if rc == 0 else "Git could not remove worktree"
 
 
 def main(argv: list[str] | None = None) -> int:
-    import argparse
-
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--roots", nargs="*", default=[os.getcwd()])
-    ap.add_argument("--fix", action="store_true", help="remove reclaimable worktrees")
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    ap.add_argument("--roots", nargs="+", type=Path, default=[Path.cwd()])
+    ap.add_argument(
+        "--fix",
+        action="store_true",
+        help="check open PRs and remove eligible worktrees",
+    )
     args = ap.parse_args(argv)
+    try:
+        paths = find_worktrees(args.roots)
+    except (OSError, RuntimeError):
+        print("REFUSED: could not inspect all roots, no removals", file=sys.stderr)
+        return 2
 
-    roots = [Path(os.path.abspath(r)) for r in args.roots]
-    paths = find_worktrees(roots)
-    worktrees: list[Worktree] = []
+    worktrees = []
     unknown = 0
-    for p in paths:
-        wt = inspect(p)
+    for path in paths:
+        wt = inspect(path)
         if wt is None:
             unknown += 1
             continue
+        if args.fix and wt.classification == "reclaimable":
+            open_pr = _open_pr(wt)
+            if open_pr is None:
+                unknown += 1
+                continue
+            wt.open_pr = open_pr
         worktrees.append(wt)
 
-    # Fail-closed: never remove anything unless every worktree classified cleanly.
-    if args.fix and unknown:
-        print(f"REFUSED: {unknown} worktree(s) could not be inspected; no removals", file=sys.stderr)
-        return 2
-
     counts = {"reclaimable": 0, "protected": 0, "dirty": 0, "unmerged": 0}
-    for w in worktrees:
-        counts[decide(w.branch, w.clean, w.merged, w.open_pr)] += 1
+    for wt in worktrees:
+        counts[wt.classification] += 1
 
     removed = 0
-    if args.fix:
-        for w in [w for w in worktrees if decide(w.branch, w.clean, w.merged, w.open_pr) == "reclaimable"]:
-            ok, err = remove(w)
-            if ok:
-                removed += 1
-            else:
-                print(f"remove FAILED {w.path}: {err}", file=sys.stderr)
+    result = 2 if unknown else 0
+    if args.fix and unknown:
+        print(
+            f"REFUSED: {unknown} incomplete inspection(s), no removals", file=sys.stderr
+        )
+    elif args.fix:
+        for wt in worktrees:
+            if wt.classification != "reclaimable":
+                continue
+            ok, err = remove(wt)
+            if not ok:
+                print(f"remove FAILED {wt.path}: {err}", file=sys.stderr)
+                result = 1
+                break
+            removed += 1
 
-    print(f"worktrees={len(worktrees)} reclaimable={counts['reclaimable']} protected={counts['protected']} "
-          f"dirty={counts['dirty']} unmerged={counts['unmerged']} unknown={unknown} removed={removed}")
-    return 0
+    print(
+        f"worktrees={len(worktrees)} reclaimable={counts['reclaimable']} protected={counts['protected']} "
+        f"dirty={counts['dirty']} unmerged={counts['unmerged']} unknown={unknown} removed={removed}"
+    )
+    return result
 
 
 if __name__ == "__main__":
