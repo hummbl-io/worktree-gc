@@ -103,7 +103,9 @@ def inspect(path: Path) -> Worktree | None:
     # The first record is the primary worktree, never a removal candidate.
     for index, record in enumerate(listing.split("\0\0")):
         fields = record.split("\0")
-        if fields[0] == "worktree " + str(path):
+        # Git prints worktree paths with forward slashes; str(path) uses the
+        # platform separator. Compare as Paths so Windows resolves equal.
+        if fields[0].startswith("worktree ") and Path(fields[0][9:]) == path:
             break
     else:
         # In a submodule Git can list the primary gitdir instead of the
@@ -123,7 +125,7 @@ def inspect(path: Path) -> Worktree | None:
         if (
             rc
             or len(parts) != 3
-            or parts[0] != str(path)
+            or Path(parts[0]) != path
             or parts[1] != parts[2]
             or fields[0] != "worktree " + parts[1]
         ):
@@ -249,8 +251,16 @@ def remove(worktree: Worktree) -> tuple[bool, str]:
         return False, "open PR or PR status unknown"
     if inspect(worktree.path) != worktree:
         return False, "worktree changed or could not be inspected"
+    # Run from the primary worktree: a cwd inside the target makes Windows
+    # refuse the directory delete and leaves an unregistered orphan.
+    rc, listing = _git(["worktree", "list", "--porcelain", "-z"], worktree.path)
+    first = listing.split("\0\0", 1)[0].split("\0", 1)[0]
+    if rc != 0 or not first.startswith("worktree "):
+        return False, "could not locate the primary worktree"
     rc, _ = _git(
-        ["worktree", "remove", "--", str(worktree.path)], worktree.path, timeout=120
+        ["worktree", "remove", "--", str(worktree.path)],
+        Path(first[len("worktree "):]),
+        timeout=120,
     )
     return rc == 0, "" if rc == 0 else "Git could not remove worktree"
 
