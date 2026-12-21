@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import os
 import subprocess
 import tempfile
 import unittest
@@ -180,3 +181,68 @@ class TestCleanup(unittest.TestCase):
                 self.assertEqual(
                     args[args.index("--repo") + 1], "github.com/example/repo"
                 )
+
+    def test_remove_refuses_when_cwd_inside_worktree(self):
+        wt = core.inspect(self.wt)
+        self.assertIsNotNone(wt)
+        sub = self.wt / "sub"
+        sub.mkdir()
+        self.git("-C", str(self.wt), "status")
+        sub.rmdir()
+        prev_cwd = Path.cwd()
+        try:
+            os.chdir(self.wt)
+            ok, msg = core.remove(wt)
+            self.assertFalse(ok)
+            self.assertIn("current working directory", msg)
+            sub.mkdir()
+            os.chdir(sub)
+            ok_sub, msg_sub = core.remove(wt)
+            self.assertFalse(ok_sub)
+            self.assertIn("current working directory", msg_sub)
+        finally:
+            os.chdir(prev_cwd)
+        self.assertTrue(self.wt.exists())
+
+    def test_git_ignores_inherited_git_env_overrides(self):
+        bogus = self.root / "not-a-repo"
+        bogus.mkdir()
+        env_patch = {
+            "GIT_DIR": str(bogus),
+            "GIT_WORK_TREE": str(bogus),
+            "GIT_COMMON_DIR": str(bogus),
+            "GIT_INDEX_FILE": str(bogus / "index"),
+            "GIT_OBJECT_DIRECTORY": str(bogus / "objects"),
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(bogus / "alt"),
+        }
+        with patch.dict(os.environ, env_patch):
+            wt = core.inspect(self.wt)
+        self.assertIsNotNone(wt)
+        self.assertEqual(wt.path, self.wt)
+        self.assertEqual(wt.branch, "first")
+
+    def test_inspect_submodule_path_compare_and_empty_header_guard(self):
+        real_git = core._git
+        wt_path = self.wt
+        git_dir = str(self.repo / ".git").replace("/", os.sep)
+        git_dir_fwd = git_dir.replace("\\", "/")
+
+        def fake_git(args, cwd, **kwargs):
+            if args[:2] == ["worktree", "list"]:
+                return 0, f"worktree {git_dir_fwd}\0HEAD abcdef1\0branch refs/heads/main\0"
+            if args[:1] == ["rev-parse"]:
+                return 0, f"{wt_path}\n{git_dir}\n{git_dir}"
+            return real_git(args, cwd, **kwargs)
+
+        with patch.object(core, "_git", side_effect=fake_git):
+            wt = core.inspect(self.wt)
+        self.assertIsNotNone(wt)
+        self.assertTrue(wt.primary)
+
+        def fake_empty_header(args, cwd, **kwargs):
+            if args[:2] == ["worktree", "list"]:
+                return 0, "worktree \0HEAD abcdef1\0branch refs/heads/main\0"
+            return real_git(args, cwd, **kwargs)
+
+        with patch.object(core, "_git", side_effect=fake_empty_header):
+            self.assertIsNone(core.inspect(self.wt))
