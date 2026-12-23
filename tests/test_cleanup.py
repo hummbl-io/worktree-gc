@@ -204,6 +204,22 @@ class TestCleanup(unittest.TestCase):
             os.chdir(prev_cwd)
         self.assertTrue(self.wt.exists())
 
+    def test_remove_refuses_when_path_resolution_fails(self):
+        wt = core.inspect(self.wt)
+        self.assertIsNotNone(wt)
+        with patch.object(core, "_open_pr", return_value=False):
+            with patch.object(core.Path, "cwd", side_effect=FileNotFoundError("deleted cwd")):
+                ok, msg = core.remove(wt)
+            self.assertFalse(ok)
+            self.assertIn("could not resolve", msg)
+            with patch.object(core, "inspect", return_value=wt), patch.object(
+                core.Path, "resolve", side_effect=RuntimeError("symlink loop")
+            ):
+                ok_loop, msg_loop = core.remove(wt)
+            self.assertFalse(ok_loop)
+            self.assertIn("could not resolve", msg_loop)
+        self.assertTrue(self.wt.exists())
+
     def test_git_ignores_inherited_git_env_overrides(self):
         bogus = self.root / "not-a-repo"
         bogus.mkdir()

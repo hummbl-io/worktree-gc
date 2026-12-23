@@ -271,8 +271,11 @@ def remove(worktree: Worktree) -> tuple[bool, str]:
         return False, "open PR or PR status unknown"
     if inspect(worktree.path) != worktree:
         return False, "worktree changed or could not be inspected"
-    cwd = Path.cwd().resolve()
-    target = worktree.path.resolve()
+    try:
+        cwd = Path.cwd().resolve()
+        target = worktree.path.resolve()
+    except (OSError, RuntimeError):
+        return False, "could not resolve current working directory or worktree path"
     if cwd.is_relative_to(target):
         return False, "cannot remove worktree containing the current working directory"
     # Run from the primary worktree: a cwd inside the target makes Windows
