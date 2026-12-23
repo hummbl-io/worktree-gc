@@ -14,6 +14,16 @@ from pathlib import Path
 
 RESERVED_BRANCHES = {"", "?", "HEAD", "main", "master"}
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__"}
+_GIT_ENV_OVERRIDES = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    }
+)
 
 
 @dataclass
@@ -48,9 +58,15 @@ def decide(branch: str, clean: bool, merged: bool, open_pr: bool) -> str:
 
 
 def _git(args: list[str], cwd: Path, timeout: int = 30) -> tuple[int, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_OVERRIDES}
     try:
         p = subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, check=False, timeout=timeout
+            ["git", *args],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=timeout,
         )
         return p.returncode, p.stdout.decode("utf-8").rstrip("\n")
     except (OSError, UnicodeError, subprocess.SubprocessError):
@@ -105,7 +121,7 @@ def inspect(path: Path) -> Worktree | None:
         fields = record.split("\0")
         # Git prints worktree paths with forward slashes; str(path) uses the
         # platform separator. Compare as Paths so Windows resolves equal.
-        if fields[0].startswith("worktree ") and Path(fields[0][9:]) == path:
+        if fields[0].startswith("worktree ") and len(fields[0]) > 9 and Path(fields[0][9:]) == path:
             break
     else:
         # In a submodule Git can list the primary gitdir instead of the
@@ -127,7 +143,11 @@ def inspect(path: Path) -> Worktree | None:
             or len(parts) != 3
             or Path(parts[0]) != path
             or parts[1] != parts[2]
-            or fields[0] != "worktree " + parts[1]
+            or not (
+                fields[0].startswith("worktree ")
+                and len(fields[0]) > 9
+                and Path(fields[0][9:]) == Path(parts[1])
+            )
         ):
             return None
         index = 0
@@ -251,6 +271,13 @@ def remove(worktree: Worktree) -> tuple[bool, str]:
         return False, "open PR or PR status unknown"
     if inspect(worktree.path) != worktree:
         return False, "worktree changed or could not be inspected"
+    try:
+        cwd = Path.cwd().resolve()
+        target = worktree.path.resolve()
+    except (OSError, RuntimeError):
+        return False, "could not resolve current working directory or worktree path"
+    if cwd.is_relative_to(target):
+        return False, "cannot remove worktree containing the current working directory"
     # Run from the primary worktree: a cwd inside the target makes Windows
     # refuse the directory delete and leaves an unregistered orphan.
     rc, listing = _git(["worktree", "list", "--porcelain", "-z"], worktree.path)
